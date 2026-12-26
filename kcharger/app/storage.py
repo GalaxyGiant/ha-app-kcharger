@@ -1,7 +1,8 @@
-"""K+CHARGER 영구 저장소 (/data/state.json, /data/cache.json).
+"""K+CHARGER 영구 저장소 (/data/state.json, /data/cache.json, /data/history.json).
 
-- state.json: 사용자가 웹 UI에서 수동으로 추가한 즐겨찾기(단골) 충전소 목록
-- cache.json: 마지막으로 조회한 단골 충전소·충전기 상태 캐시 (재시작 시 외부 조회 없이 즉시 활용)
+- state.json: 수동 추가한 즐겨찾기(단골) 충전소 목록
+- cache.json: 마지막 조회한 단골 충전소·충전기 상태 + 보유캐시 + 진행중 충전 여부
+- history.json: 월별 이용내역 캐시 및 월별 집계(Wh, kWh, 금액, 충전 횟수)
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .const import now_kst_str
+from .const import now_kst, now_kst_str
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,16 +30,23 @@ class KChargerStorage:
         self,
         state_path: str | Path = "/data/state.json",
         cache_path: str | Path = "/data/cache.json",
+        history_path: str | Path = "/data/history.json",
     ) -> None:
         self._state_path = Path(state_path)
         self._cache_path = Path(cache_path)
+        self._history_path = Path(history_path)
         self.state: dict[str, Any] = {
-            "manual_favorites": [],  # [{sid, name, address}]
+            "manual_favorites": [],
         }
         self.cache: dict[str, Any] = {
             "last_updated_kst": None,
             "login_mode": "미조회",
+            "cash": None,
+            "charging": False,
             "stations": [],
+        }
+        self.history: dict[str, Any] = {
+            "months": {},  # {"2026-11": {"updated_at": "...", "records": [...]}}
         }
 
     def load(self) -> None:
@@ -56,14 +64,25 @@ class KChargerStorage:
                 if isinstance(raw, dict):
                     self.cache["last_updated_kst"] = raw.get("last_updated_kst")
                     self.cache["login_mode"] = raw.get("login_mode", "캐시")
+                    self.cache["cash"] = raw.get("cash")
+                    self.cache["charging"] = bool(raw.get("charging", False))
                     self.cache["stations"] = list(raw.get("stations") or [])
             except Exception as err:
                 _LOGGER.error("cache.json 로드 실패: %s", err)
 
+        if self._history_path.exists():
+            try:
+                raw = json.loads(self._history_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("months"), dict):
+                    self.history["months"] = raw["months"]
+            except Exception as err:
+                _LOGGER.error("history.json 로드 실패: %s", err)
+
         _LOGGER.info(
-            "저장소 로드 완료: 수동 즐겨찾기 %d곳, 캐시 충전소 %d곳",
+            "저장소 로드 완료: 수동 즐겨찾기 %d곳, 캐시 충전소 %d곳, 이용내역 %d개월",
             len(self.state["manual_favorites"]),
             len(self.cache["stations"]),
+            len(self.history["months"]),
         )
 
     def save_state(self) -> None:
@@ -71,6 +90,9 @@ class KChargerStorage:
 
     def save_cache(self) -> None:
         _atomic_write(self._cache_path, self.cache)
+
+    def save_history(self) -> None:
+        _atomic_write(self._history_path, self.history)
 
     def has_cache(self) -> bool:
         return bool(self.cache.get("last_updated_kst"))
@@ -102,7 +124,6 @@ class KChargerStorage:
         self.state["manual_favorites"] = [f for f in favs if str(f.get("sid")) != sid_str]
         if len(self.state["manual_favorites"]) != before:
             self.save_state()
-            # 캐시에서도 수동 전용 항목이면 제거
             self.cache["stations"] = [
                 s
                 for s in self.cache.get("stations", [])
@@ -112,11 +133,63 @@ class KChargerStorage:
             return True
         return False
 
-    def update_stations_cache(self, stations: list[dict[str, Any]], login_mode: str) -> None:
+    def update_stations_cache(
+        self,
+        stations: list[dict[str, Any]],
+        login_mode: str,
+        *,
+        cash: int | None = None,
+        charging: bool = False,
+    ) -> None:
         self.cache["last_updated_kst"] = now_kst_str()
         self.cache["login_mode"] = login_mode
+        if cash is not None:
+            self.cache["cash"] = cash
+        self.cache["charging"] = bool(charging)
         self.cache["stations"] = stations
         self.save_cache()
+
+    def save_month_history(self, ym: str, records: list[dict[str, Any]]) -> None:
+        self.history.setdefault("months", {})[ym] = {
+            "updated_at": now_kst_str(),
+            "records": records,
+        }
+        self.save_history()
+
+    def get_monthly_stats(self) -> dict[str, Any]:
+        """저장된 월별 이용내역을 월별로 집계(Wh, kWh, 금액, 횟수)해 반환한다."""
+        months_map = self.history.get("months") or {}
+        monthly: list[dict[str, Any]] = []
+        for ym in sorted(months_map.keys()):
+            entry = months_map[ym] or {}
+            recs = entry.get("records") or []
+            total_wh = round(sum(float(r.get("wh") or 0) for r in recs), 1)
+            total_cost = int(sum(int(r.get("cost_won") or 0) for r in recs))
+            monthly.append(
+                {
+                    "month": ym,
+                    "count": len(recs),
+                    "total_wh": total_wh,
+                    "total_kwh": round(total_wh / 1000.0, 2),
+                    "total_cost_won": total_cost,
+                    "updated_at": entry.get("updated_at"),
+                }
+            )
+
+        cur_ym = now_kst().strftime("%Y-%m")
+        cur_stat = next((m for m in monthly if m["month"] == cur_ym), None) or {
+            "month": cur_ym,
+            "count": 0,
+            "total_wh": 0.0,
+            "total_kwh": 0.0,
+            "total_cost_won": 0,
+            "updated_at": None,
+        }
+        return {
+            "current_month": cur_stat,
+            "monthly": monthly,
+            "months_detail": months_map,
+        }
 
     def get_summary(self) -> dict[str, Any]:
         stations = self.cache.get("stations") or []
@@ -126,6 +199,8 @@ class KChargerStorage:
         return {
             "last_updated_kst": self.cache.get("last_updated_kst"),
             "login_mode": self.cache.get("login_mode", "미조회"),
+            "cash": self.cache.get("cash"),
+            "charging": bool(self.cache.get("charging", False)),
             "station_count": len(stations),
             "total_chargers": total_chargers,
             "total_available": total_available,

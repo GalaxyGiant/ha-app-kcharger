@@ -16,7 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class MqttBridge:
-    """K+CHARGER 충전소 상태 MQTT Discovery 발행 및 수동 갱신 명령 수신기."""
+    """K+CHARGER 충전소 상태·보유캐시·충전중·월별 집계 MQTT Discovery 브릿지."""
 
     def __init__(
         self,
@@ -126,7 +126,7 @@ class MqttBridge:
             },
         )
 
-        # 2) 사용가능 충전기 존재 여부 binary_sensor
+        # 2) 사용가능 충전기 존재 여부
         self._pub(
             f"homeassistant/binary_sensor/{self.prefix}_any_available/config",
             {
@@ -142,7 +142,74 @@ class MqttBridge:
             },
         )
 
-        # 3) 수동 새로고침 버튼 (HA 대시보드·자동화에서 즉시 갱신 호출용)
+        # 3) 현재 내 차량 충전중 여부 (메인 '진행중인 충전이 있습니다')
+        self._pub(
+            f"homeassistant/binary_sensor/{self.prefix}_charging/config",
+            {
+                "name": "K+CHARGER 진행중인 충전",
+                "unique_id": f"{self.prefix}_charging",
+                "default_entity_id": f"binary_sensor.{self.prefix}_charging",
+                "state_topic": f"{self.prefix}/charging/state",
+                "payload_on": "ON",
+                "payload_off": "OFF",
+                "device_class": "battery_charging",
+                "availability_topic": avail_topic,
+                "icon": "mdi:car-electric",
+                "device": dev,
+            },
+        )
+
+        # 4) 보유캐시
+        self._pub(
+            f"homeassistant/sensor/{self.prefix}_cash/config",
+            {
+                "name": "K+CHARGER 보유캐시",
+                "unique_id": f"{self.prefix}_cash",
+                "default_entity_id": f"sensor.{self.prefix}_cash",
+                "state_topic": f"{self.prefix}/cash/state",
+                "availability_topic": avail_topic,
+                "unit_of_measurement": "원",
+                "state_class": "measurement",
+                "icon": "mdi:cash",
+                "device": dev,
+            },
+        )
+
+        # 5) 당월 누적 충전량 (Wh)
+        self._pub(
+            f"homeassistant/sensor/{self.prefix}_monthly_wh/config",
+            {
+                "name": "K+CHARGER 당월 충전량",
+                "unique_id": f"{self.prefix}_monthly_wh",
+                "default_entity_id": f"sensor.{self.prefix}_monthly_wh",
+                "state_topic": f"{self.prefix}/monthly_wh/state",
+                "json_attributes_topic": f"{self.prefix}/monthly/attributes",
+                "availability_topic": avail_topic,
+                "unit_of_measurement": "Wh",
+                "state_class": "measurement",
+                "icon": "mdi:lightning-bolt",
+                "device": dev,
+            },
+        )
+
+        # 6) 당월 누적 충전금액 (원)
+        self._pub(
+            f"homeassistant/sensor/{self.prefix}_monthly_cost/config",
+            {
+                "name": "K+CHARGER 당월 충전금액",
+                "unique_id": f"{self.prefix}_monthly_cost",
+                "default_entity_id": f"sensor.{self.prefix}_monthly_cost",
+                "state_topic": f"{self.prefix}/monthly_cost/state",
+                "json_attributes_topic": f"{self.prefix}/monthly/attributes",
+                "availability_topic": avail_topic,
+                "unit_of_measurement": "원",
+                "state_class": "measurement",
+                "icon": "mdi:currency-krw",
+                "device": dev,
+            },
+        )
+
+        # 7) 수동 새로고침 버튼
         self._pub(
             f"homeassistant/button/{self.prefix}_refresh/config",
             {
@@ -161,11 +228,12 @@ class MqttBridge:
         if not self.is_connected:
             return
         summary = storage.get_summary()
+        hist_stats = storage.get_monthly_stats()
+        cur_m = hist_stats["current_month"]
         stations = summary["stations"]
         dev = self._device_info()
         avail_topic = f"{self.prefix}/availability"
 
-        # 전체 요약 발행
         self._pub(f"{self.prefix}/total/state", str(summary["total_available"]))
         self._pub(
             f"{self.prefix}/total/attributes",
@@ -174,6 +242,8 @@ class MqttBridge:
                 "total_chargers": summary["total_chargers"],
                 "total_available": summary["total_available"],
                 "total_charging": summary["total_charging"],
+                "cash": summary["cash"],
+                "charging": summary["charging"],
                 "last_updated_kst": summary["last_updated_kst"],
                 "login_mode": summary["login_mode"],
                 "stations": [
@@ -187,9 +257,25 @@ class MqttBridge:
                 ],
             },
         )
+        self._pub(f"{self.prefix}/any_available/state", "ON" if summary["any_available"] else "OFF")
+        self._pub(f"{self.prefix}/charging/state", "ON" if summary["charging"] else "OFF")
+        if summary["cash"] is not None:
+            self._pub(f"{self.prefix}/cash/state", str(summary["cash"]))
+
+        # 당월 충전량/금액 및 월별 요약
+        self._pub(f"{self.prefix}/monthly_wh/state", str(cur_m.get("total_wh", 0)))
+        self._pub(f"{self.prefix}/monthly_cost/state", str(cur_m.get("total_cost_won", 0)))
         self._pub(
-            f"{self.prefix}/any_available/state",
-            "ON" if summary["any_available"] else "OFF",
+            f"{self.prefix}/monthly/attributes",
+            {
+                "month": cur_m.get("month"),
+                "count": cur_m.get("count", 0),
+                "total_wh": cur_m.get("total_wh", 0),
+                "total_kwh": cur_m.get("total_kwh", 0),
+                "total_cost_won": cur_m.get("total_cost_won", 0),
+                "updated_at": cur_m.get("updated_at"),
+                "monthly_history": hist_stats["monthly"][-12:],
+            },
         )
 
         # 충전소별 개별 센서 Discovery 및 상태 발행
@@ -246,7 +332,6 @@ class MqttBridge:
                 },
             )
 
-        # 삭제된 충전소 센서 Discovery 정리
         removed = self._published_station_sids - current_sids
         for old_sid in removed:
             uid = f"{self.prefix}_station_{old_sid}_available"

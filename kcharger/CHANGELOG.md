@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0
+
+- **단골 충전소(`base.php?p=favorit`) 파싱 보강**: 상대/절대 Ajax 경로 자동 감지 및 JSON 재귀 탐색으로 계정의 `자주 이용하는 충전소` 목록을 정확히 수집
+- **계정 상태 연동 (`Main.php` `GetFirst`)**:
+  - **보유캐시** (`sensor.kcharger_cash`, 원) 및 **진행중인 충전 여부** (`binary_sensor.kcharger_charging`, `ON`/`OFF`) MQTT 센서 및 웹 UI 배너 추가
+- **이용내역 월별 조회 및 월별 집계 그래프 추가**:
+  - 월 선택 조회 및 최근 6개월 순차 수집(요청 간 3초+지터 준수)
+  - 월별 충전량(`Wh` / `kWh`) 및 금액(`원`) 전환 막대 그래프, 월별 집계표, 상세 이용내역 테이블 제공
+  - `sensor.kcharger_monthly_wh`, `sensor.kcharger_monthly_cost` MQTT 센서 추가
+
 ## 1.0.0
 
 - K+CHARGER(클린일렉스 `kcharger.net`) 단골 충전소 자동 연동 및 비회원 충전소 검색·즐겨찾기 관리

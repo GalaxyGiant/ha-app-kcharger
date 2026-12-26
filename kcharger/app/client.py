@@ -1,7 +1,7 @@
 """K+CHARGER (https://kcharger.net/App2) 비동기 HTTP 클라이언트.
 
 주의(서버 부하 방지):
-- 모든 충전소 조회는 병렬이 아닌 순차 호출로 수행하며,
+- 모든 충전소·이용내역 조회는 병렬이 아닌 순차 호출로 수행하며,
   요청 간 request_delay_seconds(기본 3초) + 0~1.2초 랜덤 지터를 강제한다.
 - 본 모듈은 비공식 개인용 연동 도구이며 사용에 따른 책임은 사용자 본인에게 있다.
 """
@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import json
 import logging
 import random
 import re
 from typing import Any
+from urllib.parse import urljoin
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -29,6 +31,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+MAIN_API_URL = f"{BASE_URL}/Main.php"
 
 
 def _parse_json_safe(text: str) -> Any:
@@ -39,6 +42,16 @@ def _parse_json_safe(text: str) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return None
+
+
+def _parse_number(val: Any) -> float:
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = re.sub(r"[^\d.\-]", "", str(val or ""))
+    try:
+        return float(s) if s else 0.0
+    except ValueError:
+        return 0.0
 
 
 def classify_charger_status(status_text: str, status_code: str = "") -> str:
@@ -52,12 +65,53 @@ def classify_charger_status(status_text: str, status_code: str = "") -> str:
         return "cable_connected"
     if "점검" in s or "고장" in s or "통신" in s or "미연결" in s or "중지" in s:
         return "offline"
-    # StatusCode 폴백 (K-Charger 관제 코드: 1=사용가능, 2=사용중, 7=케이블미분리 등)
     if str(status_code) == "1":
         return "available"
     if str(status_code) == "2":
         return "charging"
     return "other"
+
+
+def _extract_station_dicts_recursive(obj: Any, out: list[dict[str, Any]], seen: set[str]) -> None:
+    """JSON 응답 내 어디에 있든 SID/KEY를 가진 충전소 dict를 모두 추출한다."""
+    if isinstance(obj, dict):
+        sid = str(obj.get("SID") or obj.get("sid") or obj.get("STATION_SID") or "").strip()
+        name = str(obj.get("NAME") or obj.get("name") or obj.get("STATION_NAME") or "").strip()
+        if sid and name and sid not in seen and not obj.get("ChargerNo"):
+            seen.add(sid)
+            out.append(
+                {
+                    "sid": sid,
+                    "name": name,
+                    "address": f"{obj.get('ADD1', '')} {obj.get('ADD2', '')}".strip(),
+                    "speed": str(obj.get("speed") or ""),
+                    "connector": str(obj.get("connector") or ""),
+                    "source": "account_favorite",
+                }
+            )
+            return
+        for v in obj.values():
+            _extract_station_dicts_recursive(v, out, seen)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_station_dicts_recursive(item, out, seen)
+
+
+def _find_ajax_calls(html: str) -> list[tuple[str, str]]:
+    """HTML 내부 AjaxSendData({ command: '...' }, 'url') 호출 목록을 추출한다."""
+    calls: list[tuple[str, str]] = []
+    # 패턴 1: AjaxSendData({ command:"Search", ... }, "/App2/Foo.php", ...)
+    for m in re.finditer(
+        r"AjaxSendData\s*\(\s*\{[^}]*command\s*:\s*['\"]([^'\"]+)['\"][^}]*\}\s*,\s*['\"]([^'\"]*)['\"]",
+        html,
+        re.S,
+    ):
+        cmd = m.group(1).strip()
+        url = m.group(2).strip()
+        if cmd.lower() == "logout":
+            continue
+        calls.append((cmd, url))
+    return calls
 
 
 class KChargerClient:
@@ -75,6 +129,7 @@ class KChargerClient:
         self._session: aiohttp.ClientSession | None = None
         self.logged_in_member: bool = False
         self._last_request_ts: float = 0.0
+        self._main_html_cache: str = ""
 
     async def __aenter__(self) -> KChargerClient:
         timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
@@ -93,7 +148,6 @@ class KChargerClient:
             self._session = None
 
     async def _throttle(self) -> None:
-        """서버 부하 방지를 위해 요청 간 지연 시간 + 랜덤 지터를 적용한다."""
         loop = asyncio.get_running_loop()
         now = loop.time()
         if self._last_request_ts > 0:
@@ -106,7 +160,6 @@ class KChargerClient:
     async def ensure_session(self) -> tuple[bool, str]:
         """회원 로그인(계정 설정 시) 또는 비회원 세션을 초기화한다."""
         assert self._session is not None
-        # 초기 쿠키 발급
         async with self._session.get(BASE_PAGE_URL) as resp:
             await resp.text()
 
@@ -125,44 +178,70 @@ class KChargerClient:
             if isinstance(parsed, dict) and (parsed.get("uid") or parsed.get("ukey")):
                 self.logged_in_member = True
                 _LOGGER.info("K+CHARGER 회원 로그인 성공")
-                return True, "회원 로그인 성공"
+                return True, "회원 로그인"
             _LOGGER.warning("K+CHARGER 회원 로그인 실패(응답: %s) -> 비회원 모드로 폴백", txt[:120])
 
-        # 비회원 세션
         async with self._session.post(BASE_PAGE_URL, data={"command": "NonMember"}) as resp:
             await resp.text()
         self.logged_in_member = False
-        return False, "비회원 세션 연결"
+        return False, "비회원 세션"
 
-    async def fetch_account_favorites(self) -> list[dict[str, Any]]:
-        """로그인된 계정의 '단골 충전소' 목록을 자동 탐색해 가져온다."""
+    async def _get_main_html(self) -> str:
         assert self._session is not None
-        if not self.logged_in_member:
-            return []
+        if not self._main_html_cache:
+            await self._throttle()
+            async with self._session.get(BASE_PAGE_URL) as resp:
+                self._main_html_cache = await resp.text()
+        return self._main_html_cache
 
-        await self._throttle()
-        async with self._session.get(BASE_PAGE_URL) as resp:
-            main_html = await resp.text()
-
-        # 메인 화면에서 '단골' 또는 '즐겨' 메뉴의 base.php?p=... 경로 탐색
-        fav_page_param = ""
-        soup = BeautifulSoup(main_html, "html.parser")
+    def _find_menu_param(self, html: str, keywords: tuple[str, ...]) -> str:
+        soup = BeautifulSoup(html, "html.parser")
         for el in soup.find_all(["button", "div", "a", "li"]):
             txt = el.get_text(" ", strip=True)
-            if "단골" in txt or "즐겨" in txt:
+            if any(kw in txt for kw in keywords):
                 onclick = str(el.get("onclick") or "")
                 href = str(el.get("href") or "")
                 m = re.search(r"base\.php\?p=([A-Za-z0-9_]+)", onclick + " " + href)
                 if m:
-                    fav_page_param = m.group(1)
-                    break
-
-        if not fav_page_param:
-            # HTML 원문에서 직접 정규식 폴백
-            m = re.search(r"base\.php\?p=([A-Za-z0-9_]+)[^<]{0,200}(?:단골|즐겨)", main_html)
+                    return m.group(1)
+        for kw in keywords:
+            m = re.search(rf"base\.php\?p=([A-Za-z0-9_]+)[^<]{{0,200}}{re.escape(kw)}", html)
             if m:
-                fav_page_param = m.group(1)
+                return m.group(1)
+        return ""
 
+    async def fetch_account_summary(self) -> dict[str, Any]:
+        """Main.php(command=GetFirst)에서 보유캐시 및 진행중인 충전 여부를 조회한다."""
+        assert self._session is not None
+        if not self.logged_in_member:
+            return {"cash": None, "charging": False}
+
+        await self._throttle()
+        async with self._session.post(MAIN_API_URL, data={"command": "GetFirst"}) as resp:
+            txt = await resp.text()
+        data = _parse_json_safe(txt)
+        if not isinstance(data, dict):
+            _LOGGER.warning("GetFirst 응답 파싱 실패: %s", txt[:160])
+            return {"cash": None, "charging": False}
+
+        cash_raw = data.get("cash")
+        cash_val = int(_parse_number(cash_raw)) if cash_raw is not None and str(cash_raw) != "" else None
+        charging_val = bool(data.get("charging"))
+        _LOGGER.info("계정 요약 조회 완료: 보유캐시=%s원, 충전중=%s", cash_val, charging_val)
+        return {
+            "cash": cash_val,
+            "charging": charging_val,
+            "raw_keys": list(data.keys()),
+        }
+
+    async def fetch_account_favorites(self) -> list[dict[str, Any]]:
+        """로그인된 계정의 '단골 충전소(자주 이용하는 충전소)' 목록을 가져온다."""
+        assert self._session is not None
+        if not self.logged_in_member:
+            return []
+
+        main_html = await self._get_main_html()
+        fav_page_param = self._find_menu_param(main_html, ("단골", "즐겨"))
         if not fav_page_param:
             _LOGGER.warning("메인 메뉴에서 단골 충전소 페이지 링크를 찾지 못했습니다.")
             return []
@@ -176,66 +255,230 @@ class KChargerClient:
         stations: list[dict[str, Any]] = []
         seen_sids: set[str] = set()
 
-        # 방식 1: 페이지 내부 AjaxSendData(..., "/App2/XXX.php") JSON API 호출
-        m_api = re.search(r'AjaxSendData\s*\([^)]*command\s*:\s*["\']Search["\'][^)]*,\s*["\'](/App2/[^"\']+\.php)["\']', fav_html)
-        m_pname = re.search(r'var\s+pageName\s*=\s*["\']([^"\']+)["\']', fav_html)
-        if m_api:
-            api_url = f"https://kcharger.net{m_api.group(1)}"
-            pname = m_pname.group(1) if m_pname else fav_page_param
+        # 방식 1: 페이지 내 모든 AjaxSendData 호출 자동 감지 (상대/절대 경로 모두 지원)
+        m_pname = re.search(r"var\s+pageName\s*=\s*['\"]([^'\"]+)['\"]", fav_html)
+        pname = m_pname.group(1) if m_pname else fav_page_param
+        ajax_calls = _find_ajax_calls(fav_html)
+        if not ajax_calls:
+            # 폴백 후보
+            ajax_calls = [("Search", f"/App2/{fav_page_param.capitalize()}.php")]
+
+        for cmd, rel_url in ajax_calls:
+            api_url = urljoin(f"{BASE_URL}/", rel_url) if rel_url else fav_url
             await self._throttle()
             form = {
-                "command": "Search",
+                "command": cmd,
                 f"saveSearch[{pname}][schPage]": "List",
             }
             async with self._session.post(api_url, data=form) as resp:
                 api_txt = await resp.text()
             data = _parse_json_safe(api_txt)
-            rows = []
-            if isinstance(data, dict):
-                rows = data.get("rows") or data.get("list") or data.get("stations") or []
-            elif isinstance(data, list):
-                rows = data
-            for r in rows:
-                if not isinstance(r, dict):
-                    continue
-                sid = str(r.get("SID") or r.get("sid") or r.get("KEY") or "").strip()
-                if not sid or sid in seen_sids:
-                    continue
-                seen_sids.add(sid)
-                stations.append(
-                    {
-                        "sid": sid,
-                        "name": str(r.get("NAME") or r.get("name") or f"충전소 {sid}").strip(),
-                        "address": f"{r.get('ADD1', '')} {r.get('ADD2', '')}".strip(),
-                        "speed": str(r.get("speed") or ""),
-                        "connector": str(r.get("connector") or ""),
-                        "source": "account_favorite",
-                    }
+            if data is not None:
+                _LOGGER.info(
+                    "단골 충전소 API 응답(%s, cmd=%s): type=%s keys=%s",
+                    api_url,
+                    cmd,
+                    type(data).__name__,
+                    list(data.keys()) if isinstance(data, dict) else len(data),
                 )
+                _extract_station_dicts_recursive(data, stations, seen_sids)
+            else:
+                _LOGGER.info("단골 충전소 API 비JSON 응답(%s, cmd=%s): %s", api_url, cmd, api_txt[:180])
+                for m in re.finditer(r"base\.php\?p=station&(?:amp;)?KEY=(\d+)", api_txt):
+                    sid = m.group(1)
+                    if sid not in seen_sids:
+                        seen_sids.add(sid)
+                        stations.append({"sid": sid, "name": f"충전소 {sid}", "address": "", "source": "account_favorite"})
+            if stations:
+                break
 
-        # 방식 2: HTML에 직접 렌더링된 base.php?p=station&KEY=<SID> 링크 파싱
+        # 방식 2: HTML 원문에 직접 렌더링된 station 링크 파싱
         if not stations:
             for m in re.finditer(r"base\.php\?p=station&(?:amp;)?KEY=(\d+)", fav_html):
                 sid = m.group(1)
-                if sid in seen_sids:
-                    continue
-                seen_sids.add(sid)
-                stations.append(
-                    {
-                        "sid": sid,
-                        "name": f"충전소 {sid}",
-                        "address": "",
-                        "speed": "",
-                        "connector": "",
-                        "source": "account_favorite",
-                    }
-                )
+                if sid not in seen_sids:
+                    seen_sids.add(sid)
+                    stations.append({"sid": sid, "name": f"충전소 {sid}", "address": "", "source": "account_favorite"})
 
-        _LOGGER.info("계정 단골 충전소 %d곳 감지", len(stations))
+        if not stations:
+            _LOGGER.warning("단골 충전소 페이지(%s)에서 충전소를 찾지 못함. 감지된 Ajax=%s", fav_page_param, ajax_calls)
+        else:
+            _LOGGER.info("계정 단골 충전소 %d곳 감지: %s", len(stations), [s["name"] for s in stations])
         return stations
 
+    async def fetch_usage_history_month(self, year: int, month: int) -> list[dict[str, Any]]:
+        """로그인된 계정의 특정 월(YYYY-MM) 이용내역을 조회해 표준 리스트로 반환한다."""
+        assert self._session is not None
+        if not self.logged_in_member:
+            return []
+
+        main_html = await self._get_main_html()
+        hist_param = self._find_menu_param(main_html, ("이용내역", "충전내역"))
+        if not hist_param:
+            _LOGGER.warning("메인 메뉴에서 이용내역 페이지 링크를 찾지 못했습니다.")
+            return []
+
+        last_day = calendar.monthrange(year, month)[1]
+        start_str = f"{year:04d}-{month:02d}-01"
+        end_str = f"{year:04d}-{month:02d}-{last_day:02d}"
+
+        await self._throttle()
+        hist_url = f"{BASE_PAGE_URL}?p={hist_param}"
+        async with self._session.get(hist_url) as resp:
+            hist_html = await resp.text()
+
+        m_pname = re.search(r"var\s+pageName\s*=\s*['\"]([^'\"]+)['\"]", hist_html)
+        pname = m_pname.group(1) if m_pname else hist_param
+
+        # 페이지 내 날짜 input id 자동 감지
+        soup = BeautifulSoup(hist_html, "html.parser")
+        date_ids = [
+            str(inp.get("id"))
+            for inp in soup.find_all("input")
+            if inp.get("id") and (
+                str(inp.get("type") or "").lower() == "date"
+                or "date" in str(inp.get("id")).lower()
+                or "start" in str(inp.get("id")).lower()
+                or "end" in str(inp.get("id")).lower()
+                or "sday" in str(inp.get("id")).lower()
+                or "eday" in str(inp.get("id")).lower()
+            )
+        ]
+        start_id = date_ids[0] if len(date_ids) >= 1 else "schStartDate"
+        end_id = date_ids[1] if len(date_ids) >= 2 else "schEndDate"
+
+        ajax_calls = _find_ajax_calls(hist_html)
+        if not ajax_calls:
+            ajax_calls = [("Search", f"/App2/{hist_param.capitalize()}.php")]
+
+        cmd, rel_url = ajax_calls[0]
+        api_url = urljoin(f"{BASE_URL}/", rel_url) if rel_url else hist_url
+        _LOGGER.info(
+            "이용내역 조회(%04d-%02d): page=%s api=%s cmd=%s inputs=(%s,%s)",
+            year, month, hist_param, api_url, cmd, start_id, end_id,
+        )
+
+        await self._throttle()
+        form = {
+            "command": cmd,
+            f"saveSearch[{pname}][schPage]": "1",
+            f"saveSearch[{pname}][{start_id}]": start_str,
+            f"saveSearch[{pname}][{end_id}]": end_str,
+            start_id: start_str,
+            end_id: end_str,
+        }
+        async with self._session.post(api_url, data=form) as resp:
+            api_txt = await resp.text()
+
+        data = _parse_json_safe(api_txt)
+        if not isinstance(data, (dict, list)):
+            _LOGGER.warning("이용내역 API 비JSON 응답(%04d-%02d): %s", year, month, api_txt[:220])
+            return []
+
+        raw_rows: list[dict[str, Any]] = []
+        if isinstance(data, list):
+            raw_rows = [r for r in data if isinstance(r, dict)]
+        else:
+            for k in ("rows", "list", "data", "history", "items"):
+                if isinstance(data.get(k), list):
+                    raw_rows = [r for r in data[k] if isinstance(r, dict)]
+                    break
+            if not raw_rows:
+                # 딕셔너리 안에 첫 리스트 탐색
+                for v in data.values():
+                    if isinstance(v, list) and v and isinstance(v[0], dict):
+                        raw_rows = v
+                        break
+
+        if raw_rows:
+            _LOGGER.info("이용내역(%04d-%02d) %d건 수신 (샘플 키: %s)", year, month, len(raw_rows), list(raw_rows[0].keys())[:15])
+        else:
+            _LOGGER.info("이용내역(%04d-%02d) 0건 (응답 키: %s)", year, month, list(data.keys()) if isinstance(data, dict) else [])
+
+        records: list[dict[str, Any]] = []
+        for idx, r in enumerate(raw_rows):
+            # 다양한 키 이름 대응 (K-Charger PHP 백엔드 컬럼명)
+            start_dt = str(
+                r.get("START_TIME") or r.get("STARTTIME") or r.get("startTime")
+                or r.get("SDATE") or r.get("START_DT") or r.get("CHG_START_DT")
+                or r.get("start") or ""
+            ).strip()
+            end_dt = str(
+                r.get("END_TIME") or r.get("ENDTIME") or r.get("endTime")
+                or r.get("EDATE") or r.get("END_DT") or r.get("CHG_END_DT")
+                or r.get("end") or ""
+            ).strip()
+            duration = str(
+                r.get("USE_TIME") or r.get("USETIME") or r.get("DURATION")
+                or r.get("CHG_TIME") or r.get("duration") or ""
+            ).strip()
+            charger_no = str(
+                r.get("ChargerNo") or r.get("CHARGER_NO") or r.get("CHARGERNO")
+                or r.get("CHGER_ID") or r.get("chargerNo") or ""
+            ).strip()
+            station_name = str(
+                r.get("NAME") or r.get("STATION_NAME") or r.get("ST_NAME")
+                or r.get("CHARGER_NAME") or r.get("stationName") or ""
+            ).strip()
+
+            # 충전량 (Wh 기준 — kWh로 올 수도 있어 단위 확인)
+            wh_raw = (
+                r.get("WH") if r.get("WH") is not None else
+                r.get("USE_WH") if r.get("USE_WH") is not None else
+                r.get("CHARGE_WH") if r.get("CHARGE_WH") is not None else
+                r.get("AMOUNT") if r.get("AMOUNT") is not None else
+                r.get("POWER") if r.get("POWER") is not None else
+                r.get("CHG_QTY") if r.get("CHG_QTY") is not None else
+                r.get("KWH")
+            )
+            wh_val = _parse_number(wh_raw)
+            # KWH 키이거나 500 미만 작은 소수(kWh 단위)로 오면 Wh로 환산
+            if r.get("KWH") is not None and r.get("WH") is None and wh_val < 500:
+                wh_val = round(wh_val * 1000.0, 1)
+
+            cost_raw = (
+                r.get("PRICE") if r.get("PRICE") is not None else
+                r.get("PAY_PRICE") if r.get("PAY_PRICE") is not None else
+                r.get("COST") if r.get("COST") is not None else
+                r.get("AMT") if r.get("AMT") is not None else
+                r.get("CHARGE_PRICE") if r.get("CHARGE_PRICE") is not None else
+                r.get("TOTAL_PRICE")
+            )
+            cost_val = int(round(_parse_number(cost_raw)))
+
+            pay_type = str(
+                r.get("PAY_TYPE") or r.get("PAYTYPE") or r.get("PAYMENT") or ""
+            ).strip()
+
+            # 키가 예상과 다를 경우 원문 문자열에서 Wh / 원 추출 폴백
+            if wh_val == 0 and cost_val == 0:
+                joined = " ".join(str(v) for v in r.values() if v is not None)
+                m_wh = re.search(r"([\d,.]+)\s*Wh", joined, re.I)
+                if m_wh:
+                    wh_val = _parse_number(m_wh.group(1))
+                m_won = re.search(r"([\d,]+)\s*원", joined)
+                if m_won:
+                    cost_val = int(_parse_number(m_won.group(1)))
+
+            rec_id = str(r.get("SID") or r.get("SEQ") or f"{year:04d}{month:02d}_{idx}_{start_dt}_{charger_no}")
+            records.append(
+                {
+                    "id": rec_id,
+                    "month": f"{year:04d}-{month:02d}",
+                    "start_time": start_dt,
+                    "end_time": end_dt,
+                    "duration": duration,
+                    "charger_no": charger_no,
+                    "station_name": station_name,
+                    "wh": round(wh_val, 1),
+                    "kwh": round(wh_val / 1000.0, 2),
+                    "cost_won": cost_val,
+                    "pay_type": pay_type,
+                }
+            )
+        return records
+
     async def search_stations(self, keyword: str, limit: int = 30) -> list[dict[str, Any]]:
-        """충전소명 또는 주소로 K+CHARGER 충전소를 검색한다."""
         assert self._session is not None
         kw = (keyword or "").strip()
         if not kw:
@@ -276,7 +519,6 @@ class KChargerClient:
         return results
 
     async def fetch_station_detail(self, sid: str) -> dict[str, Any] | None:
-        """단일 충전소(SID)의 상세 정보와 개별 충전기 실시간 상태를 조회한다."""
         assert self._session is not None
         sid_str = str(sid).strip()
         if not sid_str:
@@ -318,10 +560,7 @@ class KChargerClient:
                 offline_cnt += 1
 
             contype = ch.get("CONTYPE")
-            if isinstance(contype, list):
-                conn_str = ", ".join(str(x) for x in contype if x)
-            else:
-                conn_str = str(contype or "")
+            conn_str = ", ".join(str(x) for x in contype if x) if isinstance(contype, list) else str(contype or "")
 
             chargers.append(
                 {

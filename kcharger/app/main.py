@@ -34,10 +34,11 @@ _LOGGER = logging.getLogger("kcharger")
 OPTIONS_PATH = Path("/data/options.json")
 STATE_PATH = Path("/data/state.json")
 CACHE_PATH = Path("/data/cache.json")
+HISTORY_PATH = Path("/data/history.json")
 
 
 class MemoryLogHandler(logging.Handler):
-    def __init__(self, max_entries: int = 200) -> None:
+    def __init__(self, max_entries: int = 250) -> None:
         super().__init__()
         self._buffer: deque[dict[str, str]] = deque(maxlen=max_entries)
 
@@ -90,7 +91,7 @@ class KChargerAddonService:
     def __init__(self, options: dict[str, Any], log_handler: MemoryLogHandler) -> None:
         self.options = options
         self.log_handler = log_handler
-        self.storage = KChargerStorage(STATE_PATH, CACHE_PATH)
+        self.storage = KChargerStorage(STATE_PATH, CACHE_PATH, HISTORY_PATH)
 
         self.username = str(options.get("username") or "").strip()
         self.password = str(options.get("password") or "")
@@ -120,7 +121,6 @@ class KChargerAddonService:
         return max(0, rem)
 
     def handle_mqtt_refresh(self) -> None:
-        """MQTT button.kcharger_refresh 명령 수신 시 수동 갱신을 트리거한다."""
         if self.sync_in_progress:
             _LOGGER.info("이미 조회가 진행 중이어서 MQTT 갱신 요청을 건너뜁니다.")
             return
@@ -130,7 +130,7 @@ class KChargerAddonService:
             return
         asyncio.create_task(self.run_sync(manual=True))
 
-    async def run_sync(self, manual: bool = False) -> dict[str, Any]:
+    async def run_sync(self, manual: bool = False, include_current_month_history: bool = True) -> dict[str, Any]:
         if self._sync_lock.locked():
             return {"ok": False, "error": "이미 조회가 진행 중입니다."}
         if manual:
@@ -156,7 +156,14 @@ class KChargerAddonService:
                 ) as client:
                     is_member, mode_text = await client.ensure_session()
 
-                    # 1) 계정 단골 충전소 + 수동 즐겨찾기 통합
+                    cash_val: int | None = None
+                    charging_val = False
+                    if is_member:
+                        self.sync_status_text = "보유캐시·진행중 충전 확인 중..."
+                        acc_info = await client.fetch_account_summary()
+                        cash_val = acc_info.get("cash")
+                        charging_val = bool(acc_info.get("charging", False))
+
                     target_map: dict[str, dict[str, str]] = {}
                     if is_member:
                         self.sync_status_text = "계정 단골 충전소 목록 확인 중..."
@@ -178,14 +185,6 @@ class KChargerAddonService:
                                 "source": "manual",
                             }
 
-                    if not target_map:
-                        self.storage.update_stations_cache([], mode_text)
-                        self.publish_mqtt()
-                        self.sync_status_text = "등록된 단골 충전소 없음"
-                        _LOGGER.info("조회할 단골 충전소가 없습니다. 웹 UI에서 충전소를 추가하거나 계정에 단골을 등록하세요.")
-                        return {"ok": True, "station_count": 0}
-
-                    # 2) 충전소별 순차 상세 조회 (요청 간 지연+지터 적용)
                     stations: list[dict[str, Any]] = []
                     total_n = len(target_map)
                     for idx, (sid, meta) in enumerate(target_map.items(), start=1):
@@ -197,24 +196,78 @@ class KChargerAddonService:
                             detail["source"] = meta["source"]
                             stations.append(detail)
 
-                    self.storage.update_stations_cache(stations, mode_text)
+                    # 당월 이용내역도 함께 갱신 (회원 로그인 시)
+                    if is_member and include_current_month_history:
+                        cur = now_kst()
+                        ym = cur.strftime("%Y-%m")
+                        self.sync_status_text = f"당월({ym}) 이용내역 확인 중..."
+                        recs = await client.fetch_usage_history_month(cur.year, cur.month)
+                        self.storage.save_month_history(ym, recs)
+
+                    self.storage.update_stations_cache(
+                        stations,
+                        mode_text,
+                        cash=cash_val,
+                        charging=charging_val,
+                    )
                     self.publish_mqtt()
                     summary = self.storage.get_summary()
                     self.sync_status_text = (
                         f"완료 ({summary['station_count']}곳 · 사용가능 {summary['total_available']}/{summary['total_chargers']}대)"
                     )
                     _LOGGER.info(
-                        "충전소 상태 갱신 완료: %d곳, 사용가능 %d / 전체 %d대 (%s)",
+                        "상태 갱신 완료: %d곳, 사용가능 %d/%d대, 캐시=%s원, 충전중=%s",
                         summary["station_count"],
                         summary["total_available"],
                         summary["total_chargers"],
-                        mode_text,
+                        summary["cash"],
+                        summary["charging"],
                     )
                     return {"ok": True, "summary": summary}
             except Exception as err:
                 self.last_error = str(err)
                 self.sync_status_text = f"오류: {err}"
                 _LOGGER.error("충전소 조회 오류: %s", err)
+                return {"ok": False, "error": str(err)}
+            finally:
+                self.sync_in_progress = False
+
+    async def sync_history_months(self, months: list[tuple[int, int]]) -> dict[str, Any]:
+        """지정된 월 목록[(year, month), ...]의 이용내역을 순차 조회(지연 적용)해 캐시에 저장한다."""
+        if self._sync_lock.locked():
+            return {"ok": False, "error": "이미 조회가 진행 중입니다."}
+        if not (self.username and self.password):
+            return {"ok": False, "error": "이용내역 조회는 K+CHARGER 회원 계정이 필요합니다."}
+
+        async with self._sync_lock:
+            self.sync_in_progress = True
+            self.last_error = ""
+            try:
+                async with KChargerClient(
+                    username=self.username,
+                    password=self.password,
+                    request_delay_seconds=self.request_delay_seconds,
+                ) as client:
+                    is_member, _ = await client.ensure_session()
+                    if not is_member:
+                        return {"ok": False, "error": "회원 로그인에 실패했습니다."}
+
+                    total_recs = 0
+                    for idx, (y, m) in enumerate(months, start=1):
+                        if self._stop_event.is_set():
+                            break
+                        ym = f"{y:04d}-{m:02d}"
+                        self.sync_status_text = f"이용내역 조회 중 ({idx}/{len(months)}): {ym}"
+                        recs = await client.fetch_usage_history_month(y, m)
+                        self.storage.save_month_history(ym, recs)
+                        total_recs += len(recs)
+
+                    self.publish_mqtt()
+                    self.sync_status_text = f"이용내역 {len(months)}개월({total_recs}건) 조회 완료"
+                    return {"ok": True, "months": len(months), "records": total_recs}
+            except Exception as err:
+                self.last_error = str(err)
+                _LOGGER.error("이용내역 조회 오류: %s", err)
                 return {"ok": False, "error": str(err)}
             finally:
                 self.sync_in_progress = False
@@ -295,7 +348,6 @@ class KChargerAddonService:
         await site.start()
         _LOGGER.info("K+CHARGER Ingress 웹 UI 시작됨 (포트 8099)")
 
-        # 캐시가 없고 계정 또는 수동 즐겨찾기가 있으면 최초 1회만 조회
         if not self.storage.has_cache() and (
             (self.username and self.password) or self.storage.get_manual_favorites()
         ):
@@ -325,7 +377,7 @@ def main() -> None:
     level_name = str(options.get("log_level", "info")).upper()
     level = getattr(logging, level_name, logging.INFO)
 
-    log_handler = MemoryLogHandler(max_entries=200)
+    log_handler = MemoryLogHandler(max_entries=250)
     log_handler.setFormatter(logging.Formatter("%(message)s"))
 
     logging.basicConfig(

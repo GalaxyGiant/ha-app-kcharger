@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from .const import ADDON_VERSION
+from .const import ADDON_VERSION, now_kst
 
 if TYPE_CHECKING:
     from .main import KChargerAddonService
@@ -45,10 +45,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .wrap { max-width: 960px; margin: 0 auto; padding: 14px 12px 48px; }
   header {
     display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
   }
-  h1 { margin: 0; font-size: 1.2rem; display: flex; align-items: center; gap: 7px; }
-  .sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+  h1 { margin: 0; font-size: 1.18rem; display: flex; align-items: center; gap: 7px; }
+  .sub { font-size: 0.77rem; color: var(--muted); margin-top: 2px; }
   .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .pill {
     display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px;
@@ -67,23 +67,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn.danger { background: var(--red-soft); color: var(--red); }
   .btn.sm { padding: 5px 10px; font-size: 0.78rem; }
 
+  .charging-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--green-soft); border: 2px solid var(--green); border-radius: 13px;
+    padding: 11px 14px; margin-bottom: 12px; color: var(--green); font-weight: 800;
+  }
+  .charging-banner.show { display: flex; }
+
   .summary-grid {
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; margin-bottom: 14px;
   }
   @media (min-width: 600px) { .summary-grid { grid-template-columns: repeat(4, 1fr); } }
   .stat-card {
     background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-    padding: 12px 14px; box-shadow: var(--shadow);
+    padding: 11px 13px; box-shadow: var(--shadow);
   }
-  .stat-lbl { font-size: 0.76rem; color: var(--muted); font-weight: 700; }
-  .stat-val { font-size: 1.45rem; font-weight: 800; margin-top: 2px; }
+  .stat-lbl { font-size: 0.74rem; color: var(--muted); font-weight: 700; }
+  .stat-val { font-size: 1.32rem; font-weight: 800; margin-top: 2px; }
   .stat-val.green { color: var(--green); }
   .stat-val.amber { color: var(--amber); }
+  .stat-val.blue { color: var(--primary); }
+  .stat-sub { font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
 
   .tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
   .tab-btn {
-    flex: 1; min-width: 96px; border: 1px solid var(--border); background: var(--card); color: var(--muted);
-    padding: 9px 12px; border-radius: 11px; font-size: 0.86rem; font-weight: 800; cursor: pointer;
+    flex: 1; min-width: 82px; border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    padding: 9px 8px; border-radius: 11px; font-size: 0.82rem; font-weight: 800; cursor: pointer;
   }
   .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
   .tab-panel { display: none; }
@@ -115,21 +124,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ch-st.charging { color: var(--amber); }
   .ch-st.offline { color: var(--red); }
 
-  .search-bar { display: flex; gap: 8px; margin-bottom: 12px; }
-  input[type="text"] {
-    flex: 1; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
-    background: var(--card); color: var(--text); font-size: 0.9rem;
+  .toolbar { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  input[type="text"], input[type="month"] {
+    padding: 8px 11px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); font-size: 0.88rem;
   }
+  input[type="text"] { flex: 1; min-width: 160px; }
+
+  .chart-wrap {
+    display: flex; align-items: flex-end; gap: 8px; height: 170px; padding: 14px 8px 6px;
+    background: var(--card-2); border-radius: 12px; overflow-x: auto; margin-top: 8px;
+  }
+  .bar-col {
+    flex: 1; min-width: 52px; display: flex; flex-direction: column; align-items: center;
+    justify-content: flex-end; height: 100%; cursor: pointer;
+  }
+  .bar-val { font-size: 0.68rem; font-weight: 700; color: var(--text); margin-bottom: 4px; white-space: nowrap; }
+  .bar-fill {
+    width: 28px; border-radius: 6px 6px 0 0; background: var(--primary); min-height: 4px;
+    transition: height 0.25s;
+  }
+  .bar-fill.cost { background: var(--green); }
+  .bar-col.selected .bar-fill { outline: 2px solid var(--amber); }
+  .bar-lbl { font-size: 0.72rem; color: var(--muted); margin-top: 5px; font-weight: 700; }
+
+  table.hist-tbl { width: 100%; border-collapse: collapse; font-size: 0.81rem; margin-top: 8px; }
+  table.hist-tbl th, table.hist-tbl td {
+    padding: 8px 6px; border-bottom: 1px solid var(--border); text-align: left;
+  }
+  table.hist-tbl th { color: var(--muted); font-size: 0.75rem; }
+  table.hist-tbl tr:hover { background: var(--card-2); }
+
   .notice-box {
     background: var(--amber-soft); border: 1px solid var(--amber); border-radius: 12px;
     padding: 11px 13px; font-size: 0.81rem; margin-bottom: 12px;
   }
   .log-box {
     background: #0b1220; color: #cbd5e1; font-family: ui-monospace, Consolas, monospace;
-    font-size: 0.76rem; padding: 10px; border-radius: 10px; max-height: 360px; overflow-y: auto;
+    font-size: 0.75rem; padding: 10px; border-radius: 10px; max-height: 360px; overflow-y: auto;
     white-space: pre-wrap; word-break: break-all;
   }
-  .empty { text-align: center; color: var(--muted); padding: 28px 12px; font-size: 0.9rem; }
+  .empty { text-align: center; color: var(--muted); padding: 26px 12px; font-size: 0.88rem; }
   .toast {
     position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
     background: #111827; color: #fff; padding: 9px 16px; border-radius: 999px;
@@ -143,7 +178,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <header>
     <div>
-      <h1>⚡ K+CHARGER 충전소 <span class="pill" id="verPill">v1.0.0</span></h1>
+      <h1>⚡ K+CHARGER 충전소 <span class="pill" id="verPill">v1.1.0</span></h1>
       <div class="sub" id="updatedSub">마지막 조회: 확인 중...</div>
     </div>
     <div class="actions">
@@ -153,10 +188,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </header>
 
+  <div class="charging-banner" id="chargingBanner">
+    <span>⚡ 진행중인 충전이 있습니다!</span>
+    <span style="font-size:0.78rem; font-weight:600;">binary_sensor.kcharger_charging = ON</span>
+  </div>
+
   <section class="summary-grid" id="summaryGrid"></section>
 
   <nav class="tabs">
     <button class="tab-btn active" data-tab="stations">⚡ 단골 충전소</button>
+    <button class="tab-btn" data-tab="history">📊 이용내역 · 통계</button>
     <button class="tab-btn" data-tab="search">🔍 충전소 검색</button>
     <button class="tab-btn" data-tab="logs">⚙️ 안내 · 로그</button>
   </nav>
@@ -165,9 +206,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="stationsList"></div>
   </section>
 
+  <section class="tab-panel" id="tab-history">
+    <div class="card">
+      <div class="toolbar">
+        <input type="month" id="histMonthInput" />
+        <button class="btn sm" id="btnFetchMonth">📅 이 달 조회</button>
+        <button class="btn secondary sm" id="btnFetchRecent6">📚 최근 6개월 수집</button>
+        <div style="flex:1;"></div>
+        <button class="btn secondary sm" id="btnChartMode">그래프: 충전량(Wh)</button>
+      </div>
+      <div style="font-size:0.78rem; color:var(--muted);">
+        월 막대를 클릭하면 아래에서 해당 월의 상세 충전 내역(충전일시·충전기·Wh·금액)을 확인할 수 있습니다.
+      </div>
+      <div class="chart-wrap" id="monthlyChart"></div>
+      <table class="hist-tbl" id="monthlySummaryTbl"></table>
+    </div>
+    <div class="card">
+      <strong id="detailMonthTitle" style="font-size:0.95rem;">월별 상세 이용내역</strong>
+      <div id="historyDetailBox"></div>
+    </div>
+  </section>
+
   <section class="tab-panel" id="tab-search">
     <div class="card">
-      <div class="search-bar">
+      <div class="toolbar">
         <input type="text" id="searchInput" placeholder="충전소명 또는 지역 입력 (예: 정관, 두산위브)" />
         <button class="btn" id="btnSearch">검색</button>
       </div>
@@ -198,9 +260,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 let appData = null;
+let chartMode = "wh"; // "wh" | "cost"
+let selectedMonth = new Date().toISOString().slice(0, 7);
+document.getElementById("histMonthInput").value = selectedMonth;
 
 function esc(s) {
   return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function numFmt(n) {
+  return Number(n || 0).toLocaleString("ko-KR");
 }
 function showToast(msg) {
   const el = document.getElementById("toast");
@@ -264,10 +332,111 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
   });
 });
 
+function renderHistory(hist) {
+  const monthly = (hist && hist.monthly) || [];
+  const detailMap = (hist && hist.months_detail) || {};
+  const chartEl = document.getElementById("monthlyChart");
+  const tblEl = document.getElementById("monthlySummaryTbl");
+
+  if (!monthly.length) {
+    chartEl.innerHTML = '<div class="empty" style="width:100%;">아직 조회된 이용내역이 없습니다. 위에서 <strong>이 달 조회</strong> 또는 <strong>최근 6개월 수집</strong>을 눌러주세요.</div>';
+    tblEl.innerHTML = "";
+    document.getElementById("historyDetailBox").innerHTML = '<div class="empty">내역 없음</div>';
+    return;
+  }
+
+  if (!detailMap[selectedMonth]) {
+    selectedMonth = monthly[monthly.length - 1].month;
+    document.getElementById("histMonthInput").value = selectedMonth;
+  }
+
+  const maxVal = Math.max(1, ...monthly.map(m => chartMode === "wh" ? (m.total_wh || 0) : (m.total_cost_won || 0)));
+  chartEl.innerHTML = monthly.map(m => {
+    const v = chartMode === "wh" ? (m.total_wh || 0) : (m.total_cost_won || 0);
+    const h = v > 0 ? Math.max(10, Math.round((v / maxVal) * 115)) : 4;
+    const lblVal = chartMode === "wh"
+      ? (v >= 1000 ? `${(v/1000).toFixed(1)}kWh` : `${Math.round(v)}Wh`)
+      : `${numFmt(v)}원`;
+    return `
+      <div class="bar-col ${m.month === selectedMonth ? "selected" : ""}" data-ym="${esc(m.month)}">
+        <div class="bar-val">${esc(lblVal)}</div>
+        <div class="bar-fill ${chartMode === "cost" ? "cost" : ""}" style="height:${h}px;"></div>
+        <div class="bar-lbl">${esc(m.month.slice(2))}</div>
+      </div>
+    `;
+  }).join("");
+
+  chartEl.querySelectorAll(".bar-col").forEach(col => {
+    col.addEventListener("click", () => {
+      selectedMonth = col.dataset.ym;
+      document.getElementById("histMonthInput").value = selectedMonth;
+      renderHistory(hist);
+    });
+  });
+
+  tblEl.innerHTML = `
+    <thead><tr><th>월</th><th>횟수</th><th>충전량 (Wh / kWh)</th><th>금액</th></tr></thead>
+    <tbody>
+      ${[...monthly].reverse().map(m => `
+        <tr data-ym="${esc(m.month)}" style="cursor:pointer; ${m.month === selectedMonth ? "background:var(--primary-soft);" : ""}">
+          <td><strong>${esc(m.month)}</strong></td>
+          <td>${m.count}회</td>
+          <td>${numFmt(m.total_wh)} Wh <span style="color:var(--muted);">(${m.total_kwh} kWh)</span></td>
+          <td><strong>${numFmt(m.total_cost_won)}원</strong></td>
+        </tr>
+      `).join("")}
+    </tbody>
+  `;
+  tblEl.querySelectorAll("tbody tr").forEach(tr => {
+    tr.addEventListener("click", () => {
+      selectedMonth = tr.dataset.ym;
+      document.getElementById("histMonthInput").value = selectedMonth;
+      renderHistory(hist);
+    });
+  });
+
+  const entry = detailMap[selectedMonth] || { records: [] };
+  const recs = entry.records || [];
+  document.getElementById("detailMonthTitle").textContent = `📋 ${selectedMonth} 상세 이용내역 (${recs.length}건)`;
+  const detEl = document.getElementById("historyDetailBox");
+  if (!recs.length) {
+    detEl.innerHTML = '<div class="empty">해당 월의 충전 이용내역이 없습니다.</div>';
+    return;
+  }
+  detEl.innerHTML = `
+    <table class="hist-tbl">
+      <thead><tr><th>충전일시</th><th>충전기</th><th>충전량 / 금액</th></tr></thead>
+      <tbody>
+        ${recs.map(r => `
+          <tr>
+            <td>
+              <div>${esc(r.start_time || "-")}</div>
+              ${r.end_time ? `<div style="font-size:0.74rem; color:var(--muted);">~ ${esc(r.end_time)}</div>` : ""}
+              ${r.duration ? `<div style="font-size:0.73rem; color:var(--muted);">${esc(r.duration)}</div>` : ""}
+            </td>
+            <td>
+              <div><strong>${r.charger_no ? esc(r.charger_no) + "번" : "-"}</strong></div>
+              <div style="font-size:0.75rem; color:var(--muted);">${esc(r.station_name || "")}</div>
+            </td>
+            <td>
+              <div><strong>${numFmt(r.wh)} Wh</strong></div>
+              <div style="color:var(--primary); font-weight:700;">${numFmt(r.cost_won)}원</div>
+              ${r.pay_type ? `<div style="font-size:0.72rem; color:var(--muted);">${esc(r.pay_type)}</div>` : ""}
+            </td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>
+  `;
+}
+
 function renderAll(d) {
   appData = d;
   document.getElementById("verPill").textContent = "v" + d.version;
   const s = d.summary || {};
+  const hist = d.history || {};
+  const curM = hist.current_month || {};
+
   document.getElementById("updatedSub").textContent =
     `마지막 조회: ${s.last_updated_kst || "아직 조회 전"} (${s.login_mode || "-"}) · 다음 자동: ${d.next_sync_kst || "-"}`;
 
@@ -277,62 +446,81 @@ function renderAll(d) {
 
   const refBtn = document.getElementById("btnRefresh");
   refBtn.disabled = !!d.sync_in_progress;
-  refBtn.textContent = d.sync_in_progress ? "⏳ 조회 중..." : "🔄 지금 새로고침";
+  refBtn.textContent = d.sync_in_progress ? `⏳ ${d.sync_status_text || "조회 중..."}` : "🔄 지금 새로고침";
+
+  document.getElementById("chargingBanner").classList.toggle("show", !!s.charging);
 
   document.getElementById("cfgSummary").textContent =
     `자동 조회 ${d.sync_interval_minutes > 0 ? d.sync_interval_minutes + "분" : "수동 전용"} · 요청 지연 ${d.request_delay_seconds}초+지터 · 수동 쿨다운 ${d.manual_cooldown_seconds}초`;
 
   document.getElementById("summaryGrid").innerHTML = `
-    <div class="stat-card"><div class="stat-lbl">단골 충전소</div><div class="stat-val">${s.station_count || 0}곳</div></div>
-    <div class="stat-card"><div class="stat-lbl">전체 충전기</div><div class="stat-val">${s.total_chargers || 0}대</div></div>
-    <div class="stat-card"><div class="stat-lbl">🟢 사용가능</div><div class="stat-val green">${s.total_available || 0}대</div></div>
-    <div class="stat-card"><div class="stat-lbl">🟠 사용중</div><div class="stat-val amber">${s.total_charging || 0}대</div></div>
+    <div class="stat-card">
+      <div class="stat-lbl">🟢 사용가능 / 전체</div>
+      <div class="stat-val green">${s.total_available || 0} / ${s.total_chargers || 0}대</div>
+      <div class="stat-sub">단골 ${s.station_count || 0}곳 · 사용중 ${s.total_charging || 0}대</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-lbl">💰 보유캐시</div>
+      <div class="stat-val blue">${s.cash !== null && s.cash !== undefined ? numFmt(s.cash) + "원" : "-"}</div>
+      <div class="stat-sub">${s.login_mode || "-"}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-lbl">🔌 내 차량 충전</div>
+      <div class="stat-val ${s.charging ? "green" : ""}">${s.charging ? "충전중 ⚡" : "대기"}</div>
+      <div class="stat-sub">${s.charging ? "진행중인 충전 있음" : "진행중인 충전 없음"}</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-lbl">📊 ${esc(curM.month || "당월")} 충전</div>
+      <div class="stat-val amber">${numFmt(curM.total_cost_won || 0)}원</div>
+      <div class="stat-sub">${numFmt(curM.total_wh || 0)} Wh (${curM.count || 0}회)</div>
+    </div>
   `;
 
   const stations = s.stations || [];
   const listEl = document.getElementById("stationsList");
   if (!stations.length) {
     listEl.innerHTML = '<div class="card empty">등록된 단골 충전소가 없습니다.<br/>상단 <strong>🔍 충전소 검색</strong> 탭에서 충전소를 추가하거나, 애드온 설정에 K+CHARGER 계정을 입력해 주세요.</div>';
-    return;
+  } else {
+    listEl.innerHTML = stations.map(st => {
+      const avail = st.available_count || 0;
+      const tot = st.total_count || 0;
+      const badgeCls = avail > 0 ? "ok" : "err";
+      const srcLbl = st.source === "account_favorite" ? "계정 단골" : "수동 추가";
+      return `
+        <div class="card">
+          <div class="station-head">
+            <div>
+              <div class="station-title">${esc(st.name)} <span class="pill">${srcLbl}</span></div>
+              <div class="station-addr">${esc(st.address || "")} ${st.operating_hours ? "· " + esc(st.operating_hours) : ""} ${st.use_type ? "· " + esc(st.use_type) : ""}</div>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span class="pill ${badgeCls}">사용가능 ${avail} / ${tot}대</span>
+              ${st.source === "manual" ? `<button class="btn danger sm del-fav-btn" data-sid="${esc(st.sid)}">삭제</button>` : ""}
+            </div>
+          </div>
+          <div class="charger-grid">
+            ${(st.chargers || []).map(ch => `
+              <div class="charger-chip ${esc(ch.status_category)}">
+                <div class="ch-no">#${esc(ch.charger_no || "-")}</div>
+                <div class="ch-meta">${esc(ch.type || "")} ${ch.capacity_kw ? esc(ch.capacity_kw) + "kW" : ""} · ${esc(ch.connector || "")}</div>
+                <div class="ch-st ${esc(ch.status_category)}">${esc(ch.status)}</div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll(".del-fav-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        await api(`./api/favorites/${encodeURIComponent(btn.dataset.sid)}`, { method: "DELETE" });
+        showToast("단골 충전소에서 삭제했습니다.");
+        await loadData();
+      });
+    });
   }
 
-  listEl.innerHTML = stations.map(st => {
-    const avail = st.available_count || 0;
-    const tot = st.total_count || 0;
-    const badgeCls = avail > 0 ? "ok" : "err";
-    const srcLbl = st.source === "account_favorite" ? "계정 단골" : "수동 추가";
-    return `
-      <div class="card">
-        <div class="station-head">
-          <div>
-            <div class="station-title">${esc(st.name)} <span class="pill">${srcLbl}</span></div>
-            <div class="station-addr">${esc(st.address || "")} ${st.operating_hours ? "· " + esc(st.operating_hours) : ""} ${st.use_type ? "· " + esc(st.use_type) : ""}</div>
-          </div>
-          <div style="display:flex; gap:6px; align-items:center;">
-            <span class="pill ${badgeCls}">사용가능 ${avail} / ${tot}대</span>
-            ${st.source === "manual" ? `<button class="btn danger sm del-fav-btn" data-sid="${esc(st.sid)}">삭제</button>` : ""}
-          </div>
-        </div>
-        <div class="charger-grid">
-          ${(st.chargers || []).map(ch => `
-            <div class="charger-chip ${esc(ch.status_category)}">
-              <div class="ch-no">#${esc(ch.charger_no || "-")}</div>
-              <div class="ch-meta">${esc(ch.type || "")} ${ch.capacity_kw ? esc(ch.capacity_kw) + "kW" : ""} · ${esc(ch.connector || "")}</div>
-              <div class="ch-st ${esc(ch.status_category)}">${esc(ch.status)}</div>
-            </div>
-          `).join("")}
-        </div>
-      </div>
-    `;
-  }).join("");
-
-  listEl.querySelectorAll(".del-fav-btn").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      await api(`./api/favorites/${encodeURIComponent(btn.dataset.sid)}`, { method: "DELETE" });
-      showToast("단골 충전소에서 삭제했습니다.");
-      await loadData();
-    });
-  });
+  renderHistory(hist);
 }
 
 async function loadData() {
@@ -350,11 +538,42 @@ async function loadLogs() {
 document.getElementById("btnRefresh").addEventListener("click", async () => {
   try {
     const res = await api("./api/refresh", { method: "POST" });
-    showToast(res.message || "충전소 상태 새로고침을 시작했습니다.");
+    showToast(res.message || "상태 새로고침을 시작했습니다.");
     await loadData();
-  } catch (e) {
-    showToast(e.message);
-  }
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById("btnChartMode").addEventListener("click", () => {
+  chartMode = chartMode === "wh" ? "cost" : "wh";
+  document.getElementById("btnChartMode").textContent = chartMode === "wh" ? "그래프: 충전량(Wh)" : "그래프: 금액(원)";
+  if (appData) renderHistory(appData.history);
+});
+
+document.getElementById("btnFetchMonth").addEventListener("click", async () => {
+  const ym = document.getElementById("histMonthInput").value;
+  if (!ym) return showToast("조회할 월을 선택하세요.");
+  selectedMonth = ym;
+  try {
+    const res = await api("./api/history/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ month: ym }),
+    });
+    showToast(res.message || `${ym} 이용내역 조회를 시작했습니다.`);
+    await loadData();
+  } catch (e) { showToast(e.message); }
+});
+
+document.getElementById("btnFetchRecent6").addEventListener("click", async () => {
+  try {
+    const res = await api("./api/history/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recent_months: 6 }),
+    });
+    showToast(res.message || "최근 6개월 이용내역 순차 수집을 시작했습니다.");
+    await loadData();
+  } catch (e) { showToast(e.message); }
 });
 
 async function runSearch() {
@@ -436,6 +655,7 @@ def create_web_app(service: KChargerAddonService) -> web.Application:
                 "manual_cooldown_seconds": service.manual_cooldown_seconds,
                 "cooldown_remaining": service.remaining_cooldown(),
                 "summary": service.storage.get_summary(),
+                "history": service.storage.get_monthly_stats(),
             }
         )
 
@@ -449,7 +669,31 @@ def create_web_app(service: KChargerAddonService) -> web.Application:
                 status=429,
             )
         asyncio.create_task(service.run_sync(manual=True))
-        return web.json_response({"ok": True, "message": "단골 충전소 상태 새로고침을 시작했습니다."})
+        return web.json_response({"ok": True, "message": "단골 충전소·계정 상태 새로고침을 시작했습니다."})
+
+    async def handle_history_sync(request: web.Request) -> web.Response:
+        if service.sync_in_progress:
+            return web.json_response({"error": "이미 조회가 진행 중입니다."}, status=409)
+        body: dict[str, Any] = await request.json()
+        months: list[tuple[int, int]] = []
+        if body.get("month"):
+            parts = str(body["month"]).split("-")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                months.append((int(parts[0]), int(parts[1])))
+        elif body.get("recent_months"):
+            n = max(1, min(12, int(body["recent_months"])))
+            cur = now_kst()
+            y, m = cur.year, cur.month
+            for _ in range(n):
+                months.append((y, m))
+                m -= 1
+                if m == 0:
+                    m = 12
+                    y -= 1
+        if not months:
+            return web.json_response({"error": "조회할 월을 지정하세요."}, status=400)
+        asyncio.create_task(service.sync_history_months(months))
+        return web.json_response({"ok": True, "message": f"이용내역 {len(months)}개월 조회를 시작했습니다."})
 
     async def handle_search(request: web.Request) -> web.Response:
         body: dict[str, Any] = await request.json()
@@ -486,6 +730,7 @@ def create_web_app(service: KChargerAddonService) -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/data", handle_data)
     app.router.add_post("/api/refresh", handle_refresh)
+    app.router.add_post("/api/history/sync", handle_history_sync)
     app.router.add_post("/api/search", handle_search)
     app.router.add_post("/api/favorites", handle_add_fav)
     app.router.add_delete("/api/favorites/{sid}", handle_del_fav)
