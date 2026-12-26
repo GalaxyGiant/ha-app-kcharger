@@ -19,6 +19,7 @@ from aiohttp import web
 from .client import KChargerClient
 from .const import (
     ADDON_VERSION,
+    DEFAULT_CHARGING_SYNC_INTERVAL_MINUTES,
     DEFAULT_MANUAL_COOLDOWN_SECONDS,
     DEFAULT_MQTT_TOPIC_PREFIX,
     DEFAULT_REQUEST_DELAY_SECONDS,
@@ -98,6 +99,15 @@ class KChargerAddonService:
         self.sync_interval_minutes = int(
             options.get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES)
         )
+        self.charging_sync_interval_minutes = max(
+            30,
+            int(
+                options.get(
+                    "charging_sync_interval_minutes",
+                    DEFAULT_CHARGING_SYNC_INTERVAL_MINUTES,
+                )
+            ),
+        )
         self.request_delay_seconds = max(
             1, int(options.get("request_delay_seconds", DEFAULT_REQUEST_DELAY_SECONDS))
         )
@@ -113,6 +123,7 @@ class KChargerAddonService:
         self._last_manual_sync_ts = 0.0
         self._sync_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self._reschedule_event = asyncio.Event()
 
     def remaining_cooldown(self) -> int:
         if self._last_manual_sync_ts <= 0:
@@ -204,6 +215,7 @@ class KChargerAddonService:
                         recs = await client.fetch_usage_history_month(cur.year, cur.month)
                         self.storage.save_month_history(ym, recs)
 
+                    prev_charging = bool(self.storage.get_summary().get("charging"))
                     self.storage.update_stations_cache(
                         stations,
                         mode_text,
@@ -211,6 +223,8 @@ class KChargerAddonService:
                         charging=charging_val,
                     )
                     self.publish_mqtt()
+                    if prev_charging != bool(charging_val):
+                        self._reschedule_event.set()
                     summary = self.storage.get_summary()
                     self.sync_status_text = (
                         f"완료 ({summary['station_count']}곳 · 사용가능 {summary['total_available']}/{summary['total_chargers']}대)"
@@ -285,6 +299,13 @@ class KChargerAddonService:
         if self.mqtt:
             self.mqtt.publish_state(self.storage)
 
+    def _effective_interval_minutes(self) -> tuple[int, bool]:
+        """현재 충전중 여부에 따라 적용할 자동 조회 주기(분)와 충전중 여부를 반환."""
+        is_charging = bool(self.storage.get_summary().get("charging"))
+        if is_charging and self.charging_sync_interval_minutes > 0:
+            return min(self.sync_interval_minutes, self.charging_sync_interval_minutes), True
+        return self.sync_interval_minutes, False
+
     async def scheduler_loop(self) -> None:
         if self.sync_interval_minutes <= 0:
             self.next_sync_kst = "수동 모드 (자동 조회 꺼짐)"
@@ -298,20 +319,35 @@ class KChargerAddonService:
                 self.sync_interval_minutes,
             )
 
-        interval_sec = self.sync_interval_minutes * 60
         while not self._stop_event.is_set():
+            self._reschedule_event.clear()
+            eff_min, is_charging = self._effective_interval_minutes()
+            interval_sec = eff_min * 60
             next_dt = now_kst() + timedelta(seconds=interval_sec)
             self.next_sync_kst = next_dt.strftime("%Y-%m-%d %H:%M:%S")
             _LOGGER.info(
-                "다음 자동 조회 예정: %s (%d분 후)",
+                "다음 자동 조회 예정: %s (%d분 후%s)",
                 self.next_sync_kst,
-                self.sync_interval_minutes,
+                eff_min,
+                " · 충전중 단축 주기" if is_charging else "",
             )
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_sec)
+
+            stop_wait = asyncio.create_task(self._stop_event.wait())
+            resched_wait = asyncio.create_task(self._reschedule_event.wait())
+            done, pending = await asyncio.wait(
+                {stop_wait, resched_wait},
+                timeout=interval_sec,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+
+            if self._stop_event.is_set():
                 break
-            except asyncio.TimeoutError:
-                await self.run_sync(manual=False)
+            if resched_wait in done:
+                _LOGGER.info("충전 상태 변경 감지 — 자동 조회 주기를 재계산합니다.")
+                continue
+            await self.run_sync(manual=False)
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()

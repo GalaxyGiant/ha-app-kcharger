@@ -1,5 +1,5 @@
 name: "K+CHARGER 전기차 충전소"
-version: "1.1.3"
+version: "1.1.4"
 slug: "kcharger"
 description: "클린일렉스 K+CHARGER 단골 충전소 전기차 충전기 사용가능 현황 조회 및 MQTT 연동 애드온"
 arch:
@@ -23,6 +23,7 @@ options:
   username: ""
   password: ""
   sync_interval_minutes: 300
+  charging_sync_interval_minutes: 60
   request_delay_seconds: 3
   manual_cooldown_seconds: 30
   mqtt_host: ""
@@ -35,6 +36,7 @@ schema:
   username: "str?"
   password: "password?"
   sync_interval_minutes: "int(0,10080)"
+  charging_sync_interval_minutes: "int(30,10080)"
   request_delay_seconds: "int(1,30)"
   manual_cooldown_seconds: "int(10,600)"
   mqtt_host: "str?"

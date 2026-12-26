@@ -8,6 +8,9 @@ configuration:
   sync_interval_minutes:
     name: "Auto-sync interval (minutes)"
     description: "Recommended 300 minutes (5 hours) or longer to avoid upstream server load. Set 0 for manual-only mode."
+  charging_sync_interval_minutes:
+    name: "Charging auto-sync interval (minutes)"
+    description: "Shorter polling interval applied automatically while your vehicle is charging (default 60 min / 1 hour, min 30 min). Reverts to the normal interval once charging finishes."
   request_delay_seconds:
     name: "Delay between requests (seconds)"
     description: "Minimum delay (+ 0-1.2s random jitter) between sequential station requests (3s+ recommended)"

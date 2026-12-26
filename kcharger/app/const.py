@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ADDON_NAME = "K+CHARGER 전기차 충전소"
-ADDON_VERSION = "1.1.3"
+ADDON_VERSION = "1.1.4"
 
 BASE_URL = "https://kcharger.net/App2"
 BASE_PAGE_URL = f"{BASE_URL}/base.php"
@@ -20,6 +20,7 @@ SEARCH_API_URL = f"{BASE_URL}/Search.php"
 STATION_API_URL = f"{BASE_URL}/Station.php"
 
 DEFAULT_SYNC_INTERVAL_MINUTES = 300  # 5시간 (서버 부하 방지 기본값)
+DEFAULT_CHARGING_SYNC_INTERVAL_MINUTES = 60  # 충전중일 때 1시간 주기
 DEFAULT_REQUEST_DELAY_SECONDS = 3
 DEFAULT_MANUAL_COOLDOWN_SECONDS = 30
 DEFAULT_MQTT_TOPIC_PREFIX = "kcharger"
