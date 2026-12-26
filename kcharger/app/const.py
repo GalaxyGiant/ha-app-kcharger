@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ADDON_NAME = "K+CHARGER 전기차 충전소"
-ADDON_VERSION = "1.1.2"
+ADDON_VERSION = "1.1.3"
 
 BASE_URL = "https://kcharger.net/App2"
 BASE_PAGE_URL = f"{BASE_URL}/base.php"

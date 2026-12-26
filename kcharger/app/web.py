@@ -132,21 +132,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
   input[type="text"] { flex: 1; min-width: 160px; }
 
   .chart-wrap {
-    display: flex; align-items: flex-end; gap: 8px; height: 170px; padding: 14px 8px 6px;
+    display: flex; align-items: flex-end; gap: 10px; height: 196px; padding: 14px 10px 8px;
     background: var(--card-2); border-radius: 12px; overflow-x: auto; margin-top: 8px;
   }
   .bar-col {
-    flex: 1; min-width: 52px; display: flex; flex-direction: column; align-items: center;
+    flex: 1; min-width: 78px; display: flex; flex-direction: column; align-items: center;
     justify-content: flex-end; height: 100%; cursor: pointer;
   }
-  .bar-val { font-size: 0.68rem; font-weight: 700; color: var(--text); margin-bottom: 4px; white-space: nowrap; }
+  .bar-val { font-size: 0.72rem; font-weight: 800; color: var(--primary); margin-bottom: 4px; white-space: nowrap; }
   .bar-fill {
-    width: 28px; border-radius: 6px 6px 0 0; background: var(--primary); min-height: 4px;
+    width: 30px; border-radius: 6px 6px 0 0; background: var(--primary); min-height: 4px;
     transition: height 0.25s;
   }
   .bar-fill.cost { background: var(--green); }
   .bar-col.selected .bar-fill { outline: 2px solid var(--amber); }
-  .bar-lbl { font-size: 0.72rem; color: var(--muted); margin-top: 5px; font-weight: 700; }
+  .bar-lbl { font-size: 0.73rem; color: var(--text); margin-top: 5px; font-weight: 800; }
+  .bar-sub { font-size: 0.68rem; color: var(--muted); font-weight: 700; white-space: nowrap; margin-top: 1px; }
 
   table.hist-tbl { width: 100%; border-collapse: collapse; font-size: 0.81rem; margin-top: 8px; }
   table.hist-tbl th, table.hist-tbl td {
@@ -213,7 +214,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="btn sm" id="btnFetchMonth">📅 이 달 조회</button>
         <button class="btn secondary sm" id="btnFetchRecent6">📚 최근 6개월 수집</button>
         <div style="flex:1;"></div>
-        <button class="btn secondary sm" id="btnChartMode">그래프: 충전량(Wh)</button>
+        <button class="btn secondary sm" id="btnChartMode">막대 기준: 충전량</button>
       </div>
       <div style="font-size:0.78rem; color:var(--muted);">
         월 막대를 클릭하면 아래에서 해당 월의 상세 충전 내역(충전일시·충전기·Wh·금액)을 확인할 수 있습니다.
@@ -262,6 +263,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 let appData = null;
 let chartMode = "wh"; // "wh" | "cost"
 let selectedMonth = new Date().toISOString().slice(0, 7);
+let userPickedMonth = false;
 document.getElementById("histMonthInput").value = selectedMonth;
 
 function esc(s) {
@@ -345,7 +347,7 @@ function renderHistory(hist) {
     return;
   }
 
-  if (!detailMap[selectedMonth]) {
+  if (!userPickedMonth && !detailMap[selectedMonth]) {
     selectedMonth = monthly[monthly.length - 1].month;
     document.getElementById("histMonthInput").value = selectedMonth;
   }
@@ -353,21 +355,22 @@ function renderHistory(hist) {
   const maxVal = Math.max(1, ...monthly.map(m => chartMode === "wh" ? (m.total_wh || 0) : (m.total_cost_won || 0)));
   chartEl.innerHTML = monthly.map(m => {
     const v = chartMode === "wh" ? (m.total_wh || 0) : (m.total_cost_won || 0);
-    const h = v > 0 ? Math.max(10, Math.round((v / maxVal) * 115)) : 4;
-    const lblVal = chartMode === "wh"
-      ? (v >= 1000 ? `${(v/1000).toFixed(1)}kWh` : `${Math.round(v)}Wh`)
-      : `${numFmt(v)}원`;
+    const h = v > 0 ? Math.max(10, Math.round((v / maxVal) * 105)) : 4;
+    const kwhTxt = `${Number(m.total_kwh || 0).toFixed(1)}kWh`;
+    const costCntTxt = `${numFmt(m.total_cost_won || 0)}원 (${m.count || 0}회)`;
     return `
       <div class="bar-col ${m.month === selectedMonth ? "selected" : ""}" data-ym="${esc(m.month)}">
-        <div class="bar-val">${esc(lblVal)}</div>
+        <div class="bar-val">${esc(kwhTxt)}</div>
         <div class="bar-fill ${chartMode === "cost" ? "cost" : ""}" style="height:${h}px;"></div>
         <div class="bar-lbl">${esc(m.month.slice(2))}</div>
+        <div class="bar-sub">${esc(costCntTxt)}</div>
       </div>
     `;
   }).join("");
 
   chartEl.querySelectorAll(".bar-col").forEach(col => {
     col.addEventListener("click", () => {
+      userPickedMonth = true;
       selectedMonth = col.dataset.ym;
       document.getElementById("histMonthInput").value = selectedMonth;
       renderHistory(hist);
@@ -389,16 +392,22 @@ function renderHistory(hist) {
   `;
   tblEl.querySelectorAll("tbody tr").forEach(tr => {
     tr.addEventListener("click", () => {
+      userPickedMonth = true;
       selectedMonth = tr.dataset.ym;
       document.getElementById("histMonthInput").value = selectedMonth;
       renderHistory(hist);
     });
   });
 
+  const hasMonth = Object.prototype.hasOwnProperty.call(detailMap, selectedMonth);
   const entry = detailMap[selectedMonth] || { records: [] };
   const recs = entry.records || [];
   document.getElementById("detailMonthTitle").textContent = `📋 ${selectedMonth} 상세 이용내역 (${recs.length}건)`;
   const detEl = document.getElementById("historyDetailBox");
+  if (!hasMonth) {
+    detEl.innerHTML = `<div class="empty">아직 <strong>${esc(selectedMonth)}</strong> 데이터를 조회하지 않았습니다.<br/>위에서 <strong>📅 이 달 조회</strong> 버튼을 눌러 불러오세요.</div>`;
+    return;
+  }
   if (!recs.length) {
     detEl.innerHTML = '<div class="empty">해당 월의 충전 이용내역이 없습니다.</div>';
     return;
@@ -543,15 +552,23 @@ document.getElementById("btnRefresh").addEventListener("click", async () => {
   } catch (e) { showToast(e.message); }
 });
 
+document.getElementById("histMonthInput").addEventListener("change", e => {
+  if (!e.target.value) return;
+  userPickedMonth = true;
+  selectedMonth = e.target.value;
+  if (appData) renderHistory(appData.history);
+});
+
 document.getElementById("btnChartMode").addEventListener("click", () => {
   chartMode = chartMode === "wh" ? "cost" : "wh";
-  document.getElementById("btnChartMode").textContent = chartMode === "wh" ? "그래프: 충전량(Wh)" : "그래프: 금액(원)";
+  document.getElementById("btnChartMode").textContent = chartMode === "wh" ? "막대 기준: 충전량" : "막대 기준: 금액";
   if (appData) renderHistory(appData.history);
 });
 
 document.getElementById("btnFetchMonth").addEventListener("click", async () => {
   const ym = document.getElementById("histMonthInput").value;
   if (!ym) return showToast("조회할 월을 선택하세요.");
+  userPickedMonth = true;
   selectedMonth = ym;
   try {
     const res = await api("./api/history/sync", {
