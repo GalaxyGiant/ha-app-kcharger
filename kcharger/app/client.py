@@ -396,33 +396,36 @@ class KChargerClient:
             _LOGGER.info("이용내역(%04d-%02d) 0건 (응답 키: %s)", year, month, list(data.keys()) if isinstance(data, dict) else [])
 
         records: list[dict[str, Any]] = []
+        from datetime import datetime
+        from .const import KST
+
+        def _fmt_ts(raw_val: Any) -> tuple[str, int | None]:
+            s = str(raw_val or "").strip()
+            if not s:
+                return "", None
+            if s.isdigit() and len(s) >= 9:
+                ts = int(s[:10])
+                return datetime.fromtimestamp(ts, tz=KST).strftime("%Y-%m-%d %H:%M"), ts
+            return s, None
+
         for idx, r in enumerate(raw_rows):
-            start_dt = str(
+            start_dt, ts1 = _fmt_ts(
                 r.get("STIME") or r.get("START_TIME") or r.get("STARTTIME") or r.get("startTime")
-                or r.get("SDATE") or r.get("START_DT") or r.get("CHG_START_DT")
-                or r.get("start") or ""
-            ).strip()
-            end_dt = str(
+                or r.get("SDATE") or r.get("START_DT") or r.get("CHG_START_DT") or r.get("start")
+            )
+            end_dt, ts2 = _fmt_ts(
                 r.get("ETIME") or r.get("END_TIME") or r.get("ENDTIME") or r.get("endTime")
-                or r.get("EDATE") or r.get("END_DT") or r.get("CHG_END_DT")
-                or r.get("end") or ""
-            ).strip()
+                or r.get("EDATE") or r.get("END_DT") or r.get("CHG_END_DT") or r.get("end")
+            )
             duration = str(
                 r.get("USE_TIME") or r.get("USETIME") or r.get("DURATION")
                 or r.get("CHG_TIME") or r.get("duration") or ""
             ).strip()
-            if not duration and start_dt and end_dt:
-                try:
-                    from datetime import datetime
-                    fmt = "%Y-%m-%d %H:%M:%S" if len(start_dt) >= 19 else "%Y-%m-%d %H:%M"
-                    dt1 = datetime.strptime(start_dt[:19], fmt)
-                    dt2 = datetime.strptime(end_dt[:19], fmt)
-                    secs = max(0, int((dt2 - dt1).total_seconds()))
-                    h, rem = divmod(secs, 3600)
-                    m_dur, s_dur = divmod(rem, 60)
-                    duration = f"{h}시간 {m_dur}분 {s_dur}초" if h else f"{m_dur}분 {s_dur}초"
-                except Exception:
-                    pass
+            if not duration and ts1 is not None and ts2 is not None and ts2 >= ts1:
+                secs = ts2 - ts1
+                h, rem = divmod(secs, 3600)
+                m_dur, s_dur = divmod(rem, 60)
+                duration = f"{h}시간 {m_dur}분 {s_dur}초" if h else f"{m_dur}분 {s_dur}초"
 
             charger_no = str(
                 r.get("NUMBER") or r.get("ChargerNo") or r.get("CHARGER_NO") or r.get("CHARGERNO")

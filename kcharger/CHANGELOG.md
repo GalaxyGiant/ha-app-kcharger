@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- 이용내역의 Unix 타임스탬프(`STIME`, `ETIME`)를 KST 날짜·시각(`YYYY-MM-DD HH:MM`) 및 충전 소요시간(`X시간 Y분 Z초`)으로 깔끔하게 변환 표시
+
 ## 1.1.1
 
 - `UseList.php` 실제 응답 컬럼(`TRADE_NO`, `STIME`, `ETIME`, `CHARGED`, `PAYED`, `PAYMETHOD`, `NUMBER`, `POSTNAME`, `NAME`)에 맞춰 이용내역 충전량(Wh)·금액(원)·충전시간·충전기번호 파싱 정확도 수정
