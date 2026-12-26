@@ -287,24 +287,72 @@ async function api(url, opts) {
 
 function hideParentHaIngressHeader() {
   try {
-    const ua = (navigator.userAgent || "").toLowerCase();
-    const isMobileApp = ua.includes("homeassistant") || ua.includes("home assistant")
-      || !!(window.top && (window.top.externalApp || window.top.webkit?.messageHandlers?.externalBus));
-    if (!isMobileApp) return;
+    if (!window.top || window.top === window) return;
+    const ua = (navigator.userAgent || "") + " " + (window.top.navigator?.userAgent || "");
+    const haEl = window.top.document.querySelector("home-assistant");
+    const isAdmin = haEl?.hass?.user?.is_admin;
+    const isHaApp =
+      /home\s*assistant/i.test(ua) ||
+      Boolean(window.top.externalApp) ||
+      Boolean(window.top.webkit?.messageHandlers?.externalBus);
+    if (!isHaApp && isAdmin !== false) return;
+
+    const isAndroidApp = isHaApp && /android/i.test(ua);
+    let safeTopExpr = "max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))";
+    try {
+      const probe = window.top.document.createElement("div");
+      probe.style.cssText = `position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:${safeTopExpr};`;
+      window.top.document.body.appendChild(probe);
+      const px = parseFloat(window.top.getComputedStyle(probe).paddingTop) || 0;
+      probe.remove();
+      if (px <= 0 && isAndroidApp) safeTopExpr = "36px";
+    } catch (e) {}
+
+    const css = `
+      .toolbar, header, .header, .mdc-top-app-bar, ha-menu-button, .title {
+        display: none !important; height: 0 !important; min-height: 0 !important; padding: 0 !important; margin: 0 !important;
+      }
+      .content, main, .mdc-top-app-bar--fixed-adjust {
+        padding-top: 0 !important; margin-top: 0 !important; top: 0 !important; height: 100dvh !important; max-height: 100dvh !important;
+      }
+      iframe {
+        padding-top: ${safeTopExpr} !important; box-sizing: border-box !important; margin-top: 0 !important; top: 0 !important; height: 100dvh !important; max-height: 100dvh !important; background: var(--primary-background-color, #ffffff) !important;
+      }
+    `;
+
+    const injectIntoRoot = (root) => {
+      if (!root || root.querySelector("#kcharger-hide-ha-header")) return;
+      const st = window.top.document.createElement("style");
+      st.id = "kcharger-hide-ha-header";
+      st.textContent = css;
+      root.appendChild(st);
+    };
+
+    const applyFromFrame = () => {
+      let node = window.frameElement;
+      if (!node) return false;
+      for (let depth = 0; depth < 8 && node; depth++) {
+        const root = node.getRootNode ? node.getRootNode() : null;
+        const host = root && root.host ? root.host : null;
+        const hostTag = (host?.tagName || "").toLowerCase();
+        if (hostTag === "home-assistant-main" || hostTag === "home-assistant") break;
+        if (root && root !== window.top.document) {
+          injectIntoRoot(root);
+          root.querySelectorAll("hass-subpage, ha-top-app-bar-fixed, hass-tabs-subpage").forEach(el => {
+            if (el.shadowRoot) injectIntoRoot(el.shadowRoot);
+          });
+        }
+        const nodeTag = (node.tagName || "").toLowerCase();
+        if (node.shadowRoot && (nodeTag.includes("subpage") || nodeTag.includes("app-bar") || nodeTag.includes("ingress"))) {
+          injectIntoRoot(node.shadowRoot);
+        }
+        node = node.parentElement || host;
+      }
+    };
+
     let tries = 0;
     const tick = () => {
-      try {
-        let node = window.frameElement;
-        while (node) {
-          const root = node.getRootNode && node.getRootNode();
-          const host = root && root.host;
-          if (root && root.querySelector) {
-            const tb = root.querySelector("app-header, .toolbar, ha-top-app-bar-fixed");
-            if (tb) tb.style.display = "none";
-          }
-          node = node.parentElement || host;
-        }
-      } catch (e) {}
+      applyFromFrame();
       if (++tries < 6) setTimeout(tick, 300);
     };
     tick();
