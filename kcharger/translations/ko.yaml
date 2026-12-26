@@ -1,0 +1,34 @@
+configuration:
+  username:
+    name: "K+CHARGER 아이디 (선택)"
+    description: "입력하면 계정에 등록된 '단골 충전소' 목록을 자동으로 불러옵니다. 비워두면 비회원 모드로 동작하며 웹 UI에서 직접 충전소를 추가할 수 있습니다."
+  password:
+    name: "K+CHARGER 비밀번호 (선택)"
+    description: "K+CHARGER 앱 로그인 비밀번호"
+  sync_interval_minutes:
+    name: "자동 조회 주기 (분)"
+    description: "서버 부하 방지를 위해 300분(5시간) 이상을 권장합니다. 0으로 설정하면 자동 조회를 끄고 수동 버튼(웹 UI / MQTT)으로만 갱신합니다."
+  request_delay_seconds:
+    name: "충전소 요청 간 지연 시간 (초)"
+    description: "서버 부하 방지를 위해 여러 충전소를 순차 조회할 때 요청 사이에 대기하는 시간(초) + 0~1.2초 랜덤 지터 (최소 3초 권장)"
+  manual_cooldown_seconds:
+    name: "수동 새로고침 쿨다운 (초)"
+    description: "연속 호출 방지를 위한 수동 갱신 최소 대기 시간(초, 기본 30초)"
+  mqtt_host:
+    name: "MQTT 브로커 호스트 (비워두면 자동 감지)"
+    description: "비워두면 Home Assistant Mosquitto 애드온에 자동 연결됩니다."
+  mqtt_port:
+    name: "MQTT 포트"
+    description: "MQTT 브로커 포트 (기본 1883)"
+  mqtt_username:
+    name: "MQTT 사용자명 (선택)"
+    description: "Supervisor 자동 감지 시 비워두어도 됩니다."
+  mqtt_password:
+    name: "MQTT 비밀번호 (선택)"
+    description: "Supervisor 자동 감지 시 비워두어도 됩니다."
+  mqtt_topic_prefix:
+    name: "MQTT 토픽 접두사"
+    description: "기본값: kcharger"
+  log_level:
+    name: "로그 레벨"
+    description: "애드온 로그 상세 수준"
