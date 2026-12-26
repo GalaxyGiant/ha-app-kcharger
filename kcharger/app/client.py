@@ -397,14 +397,13 @@ class KChargerClient:
 
         records: list[dict[str, Any]] = []
         for idx, r in enumerate(raw_rows):
-            # 다양한 키 이름 대응 (K-Charger PHP 백엔드 컬럼명)
             start_dt = str(
-                r.get("START_TIME") or r.get("STARTTIME") or r.get("startTime")
+                r.get("STIME") or r.get("START_TIME") or r.get("STARTTIME") or r.get("startTime")
                 or r.get("SDATE") or r.get("START_DT") or r.get("CHG_START_DT")
                 or r.get("start") or ""
             ).strip()
             end_dt = str(
-                r.get("END_TIME") or r.get("ENDTIME") or r.get("endTime")
+                r.get("ETIME") or r.get("END_TIME") or r.get("ENDTIME") or r.get("endTime")
                 or r.get("EDATE") or r.get("END_DT") or r.get("CHG_END_DT")
                 or r.get("end") or ""
             ).strip()
@@ -412,17 +411,33 @@ class KChargerClient:
                 r.get("USE_TIME") or r.get("USETIME") or r.get("DURATION")
                 or r.get("CHG_TIME") or r.get("duration") or ""
             ).strip()
+            if not duration and start_dt and end_dt:
+                try:
+                    from datetime import datetime
+                    fmt = "%Y-%m-%d %H:%M:%S" if len(start_dt) >= 19 else "%Y-%m-%d %H:%M"
+                    dt1 = datetime.strptime(start_dt[:19], fmt)
+                    dt2 = datetime.strptime(end_dt[:19], fmt)
+                    secs = max(0, int((dt2 - dt1).total_seconds()))
+                    h, rem = divmod(secs, 3600)
+                    m_dur, s_dur = divmod(rem, 60)
+                    duration = f"{h}시간 {m_dur}분 {s_dur}초" if h else f"{m_dur}분 {s_dur}초"
+                except Exception:
+                    pass
+
             charger_no = str(
-                r.get("ChargerNo") or r.get("CHARGER_NO") or r.get("CHARGERNO")
+                r.get("NUMBER") or r.get("ChargerNo") or r.get("CHARGER_NO") or r.get("CHARGERNO")
                 or r.get("CHGER_ID") or r.get("chargerNo") or ""
             ).strip()
-            station_name = str(
+            post_name = str(r.get("POSTNAME") or "").strip()
+            ch_name = str(
                 r.get("NAME") or r.get("STATION_NAME") or r.get("ST_NAME")
                 or r.get("CHARGER_NAME") or r.get("stationName") or ""
             ).strip()
+            station_name = f"{post_name} {ch_name}".strip() if post_name and ch_name not in post_name else (post_name or ch_name)
 
-            # 충전량 (Wh 기준 — kWh로 올 수도 있어 단위 확인)
+            # 충전량 (Wh 기준: UseList.php의 CHARGED 컬럼이 Wh 단위)
             wh_raw = (
+                r.get("CHARGED") if r.get("CHARGED") is not None else
                 r.get("WH") if r.get("WH") is not None else
                 r.get("USE_WH") if r.get("USE_WH") is not None else
                 r.get("CHARGE_WH") if r.get("CHARGE_WH") is not None else
@@ -432,11 +447,11 @@ class KChargerClient:
                 r.get("KWH")
             )
             wh_val = _parse_number(wh_raw)
-            # KWH 키이거나 500 미만 작은 소수(kWh 단위)로 오면 Wh로 환산
-            if r.get("KWH") is not None and r.get("WH") is None and wh_val < 500:
+            if r.get("KWH") is not None and r.get("CHARGED") is None and r.get("WH") is None and wh_val < 500:
                 wh_val = round(wh_val * 1000.0, 1)
 
             cost_raw = (
+                r.get("PAYED") if r.get("PAYED") is not None else
                 r.get("PRICE") if r.get("PRICE") is not None else
                 r.get("PAY_PRICE") if r.get("PAY_PRICE") is not None else
                 r.get("COST") if r.get("COST") is not None else
@@ -446,21 +461,14 @@ class KChargerClient:
             )
             cost_val = int(round(_parse_number(cost_raw)))
 
-            pay_type = str(
-                r.get("PAY_TYPE") or r.get("PAYTYPE") or r.get("PAYMENT") or ""
+            pay_raw = str(
+                r.get("PAYMETHOD") if r.get("PAYMETHOD") is not None else
+                (r.get("PAY_TYPE") or r.get("PAYTYPE") or r.get("PAYMENT") or "")
             ).strip()
+            pay_map = {"0": "캐시", "1": "신용카드", "2": "로밍", "C": "캐시"}
+            pay_type = pay_map.get(pay_raw, pay_raw)
 
-            # 키가 예상과 다를 경우 원문 문자열에서 Wh / 원 추출 폴백
-            if wh_val == 0 and cost_val == 0:
-                joined = " ".join(str(v) for v in r.values() if v is not None)
-                m_wh = re.search(r"([\d,.]+)\s*Wh", joined, re.I)
-                if m_wh:
-                    wh_val = _parse_number(m_wh.group(1))
-                m_won = re.search(r"([\d,]+)\s*원", joined)
-                if m_won:
-                    cost_val = int(_parse_number(m_won.group(1)))
-
-            rec_id = str(r.get("SID") or r.get("SEQ") or f"{year:04d}{month:02d}_{idx}_{start_dt}_{charger_no}")
+            rec_id = str(r.get("TRADE_NO") or r.get("SID") or r.get("SEQ") or f"{year:04d}{month:02d}_{idx}_{start_dt}_{charger_no}")
             records.append(
                 {
                     "id": rec_id,

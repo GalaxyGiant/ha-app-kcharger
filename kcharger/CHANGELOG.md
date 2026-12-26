@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.1
+
+- `UseList.php` 실제 응답 컬럼(`TRADE_NO`, `STIME`, `ETIME`, `CHARGED`, `PAYED`, `PAYMETHOD`, `NUMBER`, `POSTNAME`, `NAME`)에 맞춰 이용내역 충전량(Wh)·금액(원)·충전시간·충전기번호 파싱 정확도 수정
+
 ## 1.1.0
 
 - **단골 충전소(`base.php?p=favorit`) 파싱 보강**: 상대/절대 Ajax 경로 자동 감지 및 JSON 재귀 탐색으로 계정의 `자주 이용하는 충전소` 목록을 정확히 수집

@@ -1,5 +1,5 @@
 name: "K+CHARGER 전기차 충전소"
-version: "1.1.0"
+version: "1.1.1"
 slug: "kcharger"
 description: "클린일렉스 K+CHARGER 단골 충전소 전기차 충전기 사용가능 현황 조회 및 MQTT 연동 애드온"
 arch:
